@@ -250,7 +250,7 @@ load_env() {
     BASE_DIR="$VM_DIR/base"
     NAS_ROOT="${DIGEN_NAS_ROOT:-/srv/nas/export/users}"
     SNAPSHOT_ROOT="${DIGEN_SNAPSHOT_ROOT:-/srv/nas/snapshots}"
-    LISTEN="${DIGEN_LISTEN:-127.0.0.1:8000}"
+    LISTEN="${DIGEN_LISTEN:-0.0.0.0:8000}"
     AUTH_MODE="${DIGEN_AUTH_MODE:-token}"
     MANAGE_NFS="${DIGEN_MANAGE_NFS:-true}"
     NFS_HOST="${DIGEN_NFS_HOST:-}"
@@ -272,20 +272,25 @@ ensure_env() {
     [ -f "$example" ] || example="$REL_DIR/env.example"
     [ -f "$example" ] || die "找不到 env.example"
 
-    local token viewer tmp
+    local token viewer listen tmp
     token="$(make_secret)"
     viewer="$(make_secret)"
+    # 默认对外监听；首次安装前可用 DIGEN_LISTEN=127.0.0.1:8000 收回到本机。
+    listen="${DIGEN_LISTEN:-0.0.0.0:8000}"
     tmp="$(mktemp "$env_dir/.digen-bot.env.XXXXXX")"
     if ! sed \
+        -e "s|^DIGEN_LISTEN=.*|DIGEN_LISTEN=$listen|" \
         -e "s|^DIGEN_SERVICE_TOKEN=.*|DIGEN_SERVICE_TOKEN=$token|" \
         -e "s|^DIGEN_VIEWER_SECRET=.*|DIGEN_VIEWER_SECRET=$viewer|" \
         "$example" >"$tmp"; then
         rm -f "$tmp"
         die "生成 $ENV_FILE 失败"
     fi
+    # env.example 缺这一行时补上，保证默认值不依赖模板版本。
+    grep -q '^DIGEN_LISTEN=' "$tmp" || printf 'DIGEN_LISTEN=%s\n' "$listen" >>"$tmp"
     chmod 0600 "$tmp"
     mv "$tmp" "$ENV_FILE"
-    log "已生成配置: $ENV_FILE（token 已随机化）"
+    log "已生成配置: $ENV_FILE（token 已随机化，listen=$listen）"
 }
 
 validate_env() {
@@ -300,6 +305,11 @@ validate_env() {
     case "$LISTEN" in
         *:*) ;;
         *) die "DIGEN_LISTEN 格式不对: $LISTEN" ;;
+    esac
+    case "${LISTEN%:*}" in
+        ""|"0.0.0.0"|"::"|"[::]"|"*")
+            warn "API 监听 $LISTEN（对外暴露）：/metrics 不鉴权，请用防火墙或内网边界限制 8000"
+            ;;
     esac
     if [ -n "${DIGEN_TLS_CERT:-}" ] || [ -n "${DIGEN_TLS_KEY:-}" ]; then
         [ -n "${DIGEN_TLS_CERT:-}" ] && [ -n "${DIGEN_TLS_KEY:-}" ] \

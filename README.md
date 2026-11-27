@@ -21,6 +21,9 @@ sudo ./install.sh install --version v2026.11.13
 
 节点配置在 `/etc/digen-bot/digen-bot.env`。脚本第一次运行时会生成它，并随机 `DIGEN_SERVICE_TOKEN` 和 `DIGEN_VIEWER_SECRET`。要改 `DIGEN_NODE_ID`、监听地址或 NAS 路径，在 `install` 之前写好这个文件，或者装完后改完再 `systemctl restart digen-bot`。
 
+默认 `DIGEN_LISTEN=0.0.0.0:8000`（所有网卡）。`/metrics` 不鉴权，所以请用防火墙 /
+安全组只放行可信网段；只想本机访问就设 `DIGEN_LISTEN=127.0.0.1:8000`。
+
 ## 升级、检查、卸载
 
 ```bash
