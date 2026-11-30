@@ -323,6 +323,13 @@ ask_value() {
         printf '  %s: %s\n' "$prompt" "${!name}" >&2
         return 0
     fi
+    # 非交互（CI / curl | bash）：不能 read，会偷脚本自身的输入；只用默认值或报错。
+    if [ ! -t 0 ]; then
+        [ -n "$default" ] || die "非交互安装缺少 $name（用 --backup-* 参数或 DIGEN_* 环境变量提供）"
+        printf -v "$name" '%s' "$default"
+        printf '  %s: %s（非交互，取默认值）\n' "$prompt" "$default" >&2
+        return 0
+    fi
     if [ -n "$default" ]; then
         read -r -p "  $prompt [$default]: " answer || answer=""
         answer="${answer:-$default}"
@@ -337,6 +344,9 @@ ask_secret() {
     if [ -n "${!name:-}" ]; then
         printf '  %s: ********（来自环境变量）\n' "$prompt" >&2
         return 0
+    fi
+    if [ ! -t 0 ]; then
+        die "非交互安装缺少 $prompt（用环境变量预置，不要走命令行参数）"
     fi
     printf '  %s（输入不回显）: ' "$prompt" >&2
     IFS= read -rs answer || answer=""
@@ -363,10 +373,16 @@ EOF
 }
 
 collect_s3() {
-    ask_value BACKUP_S3_ENDPOINT "S3 endpoint（如 https://s3.ap-southeast-1.wasabisys.com）"
-    ask_value BACKUP_S3_BUCKET "bucket"
-    ask_value BACKUP_S3_PREFIX "prefix" "persistent/bot-workspaces"
-    ask_value BACKUP_S3_REGION "S3 region（可空）"
+    # 默认值 = Wasabi 新加坡 + 生产备份桶；回车接受，非交互（EOF）也走默认。
+    local def_endpoint="https://s3.ap-southeast-1.wasabisys.com"
+    local def_bucket="ribo-bot-backup-prod"
+    local def_prefix="persistent/bot-workspaces"
+    local def_region="ap-southeast-1"
+
+    ask_value BACKUP_S3_ENDPOINT "S3 endpoint（回车用 Wasabi 新加坡）" "$def_endpoint"
+    ask_value BACKUP_S3_BUCKET "bucket（回车用生产备份桶）" "$def_bucket"
+    ask_value BACKUP_S3_PREFIX "prefix" "$def_prefix"
+    ask_value BACKUP_S3_REGION "S3 region" "$def_region"
     ask_secret BACKUP_AK "access key id"
     ask_secret BACKUP_SK "secret access key"
 
@@ -424,6 +440,7 @@ collect_nfs() {
 resolve_restic_password() {
     DIGEN_RESTIC_PASSWORD="${DIGEN_RESTIC_PASSWORD:-}"
     if [ -z "$DIGEN_RESTIC_PASSWORD" ]; then
+        [ -t 0 ] || die "非交互安装缺少 DIGEN_RESTIC_PASSWORD（所有节点必须一致）"
         printf '  restic 仓库密码（所有节点必须一致，输入不回显）: ' >&2
         IFS= read -rs DIGEN_RESTIC_PASSWORD || DIGEN_RESTIC_PASSWORD=""
         printf '\n' >&2

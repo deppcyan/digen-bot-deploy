@@ -37,6 +37,17 @@ workspace 备份后端（节点本地盘 -> restic 增量备份；可跳过，�
 选择 [1/2/3]（默认 3）:
 ```
 
+选 S3 后这些字段都有默认值，直接回车即可（非交互安装也取这些默认）：
+
+| 字段 | 默认值 |
+|---|---|
+| endpoint | `https://s3.ap-southeast-1.wasabisys.com`（Wasabi 新加坡） |
+| bucket | `ribo-bot-backup-prod` |
+| prefix | `persistent/bot-workspaces` |
+| region | `ap-southeast-1` |
+
+AK/SK 与 restic 密码没有默认值，必须输入或由环境变量提供。
+
 装完会生成：
 
 ```
@@ -79,6 +90,8 @@ sudo DIGEN_NODE_REGION=cn-1 ./install.sh install --version v2026.11.13 \
 要点：
 
 - 不给 `--backup-backend` 且非 TTY（CI / `curl | bash`）→ 按“不启用”处理，不会卡住。
+- S3 的 endpoint / bucket 有默认值（Wasabi 新加坡 + `ribo-bot-backup-prod`），回车即接受；
+  非交互时同样取默认，但 AK/SK 和 restic 密码只能由环境变量提供（缺失会直接报错）。
 - 已存在 `backup-repos.json` 时升级/重装一律不覆盖，也不会再问；要换后端请先移走该文件。
   （旧条目别删：`bot.workspace_backup.repo_id` 还指着它，删了历史快照 restore 不了。）
 - NFS 后端不允许把备份目录放进 workspace 导出目录（guest 能写坏 restic repo）。
