@@ -41,7 +41,7 @@ workspace 备份后端（节点本地盘 -> restic 增量备份；可跳过，�
 
 | 字段 | 默认值 |
 |---|---|
-| repo id | `s3-wasabi`（NFS 后端为 `nfs-<region>-backup`） |
+| repo id | `s3-wasabi`（NFS 后端为 `nfs-<region>`） |
 | endpoint | `https://s3.ap-southeast-1.wasabisys.com`（Wasabi 新加坡） |
 | bucket | `ribo-bot-backup-prod` |
 | prefix | `persistent/bot-workspaces` |
@@ -83,7 +83,7 @@ sudo ./install.sh install --version v2026.11.13 \
 # AK/SK 与 restic 密码只从环境变量取（避免 ps/history 泄露）
 export DIGEN_BACKUP_AK=... DIGEN_BACKUP_SK=... DIGEN_RESTIC_PASSWORD=...
 
-# 同 region 的第二个 NFS 节点（region 必填，repo id 默认 nfs-<region>-backup）
+# 同 region 的第二个 NFS 节点（region 必填，repo id 默认 nfs-<region>）
 sudo DIGEN_NODE_REGION=cn-1 ./install.sh install --version v2026.11.13 \
   --backup-backend nfs --backup-nfs-path /var/lib/digen/backup/workspaces
 ```
@@ -95,7 +95,7 @@ sudo DIGEN_NODE_REGION=cn-1 ./install.sh install --version v2026.11.13 \
   非交互时同样取默认，但 AK/SK 和 restic 密码只能由环境变量提供（缺失会直接报错）。
 - 已存在 `backup-repos.json` 时升级/重装一律不覆盖，也不会再问；要换后端请先移走该文件。
   （旧条目别删：`bot.workspace_backup.repo_id` 还指着它，删了历史快照 restore 不了。）
-- repo id 约定 `<type>-<位置或角色>`：`s3-wasabi`、`s3-mirror`、`nfs-cn-1-backup`。
+- repo id 约定 `<type>-<位置或角色>`：`s3-wasabi`、`s3-mirror`、`nfs-cn-1`。
   **不要写 `default` / `enabled` 这类可变状态**（控制面上是独立开关，取消勾选后 id 就自相矛盾）。
   只允许小写字母 / 数字 / 中划线、2-41 字符（`^[a-z0-9][a-z0-9-]{1,40}$`）：安装时按这个规则先校验，
   控制面 `POST /backup/repos` 也按同一规则 400。id 是控制面和节点共同的 key，落库后不能原地改

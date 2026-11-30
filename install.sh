@@ -106,7 +106,7 @@ usage() {
   --username USER      login 用户名（密码/OAT 从 stdin 读）
   --env-file PATH      覆盖默认 $ENV_FILE
   --backup-backend K   workspace 备份后端: s3 | nfs | none（不给则交互选择）
-  --backup-repo-id ID  repo id（默认 s3-wasabi / nfs-<region>-backup）
+  --backup-repo-id ID  repo id（默认 s3-wasabi / nfs-<region>）
   --backup-endpoint U  S3 endpoint（必须带 http(s)://）
   --backup-bucket B    S3 bucket
   --backup-prefix P    S3 prefix（默认 persistent/bot-workspaces）
@@ -426,7 +426,7 @@ collect_nfs() {
         fi
     fi
 
-    BACKUP_REPO_ID="${BACKUP_REPO_ID:-nfs-$NODE_REGION-backup}"
+    BACKUP_REPO_ID="${BACKUP_REPO_ID:-nfs-$NODE_REGION}"
 }
 
 resolve_restic_password() {
@@ -593,7 +593,7 @@ PY
 # 落库后改不了（bot.workspace_backup.repo_id 是外键），控制面登记接口
 # （POST /api/v1/admin/bots/cloud/backup/repos）只接受
 # ^[a-z0-9][a-z0-9-]{1,40}$。所以生成时先按同一规则拦，别等 POST 被 400。
-# 命名约定 `<type>-<位置或角色>`：s3-wasabi / s3-mirror / nfs-cn-1-backup。
+# 命名约定 `<type>-<位置或角色>`：s3-wasabi / s3-mirror / nfs-cn-1。
 repo_id_valid() {
     [[ "$1" =~ ^[a-z0-9][a-z0-9-]{1,40}$ ]]
 }
@@ -743,7 +743,7 @@ ensure_backup_repos() {
     command -v python3 >/dev/null 2>&1 \
         || die "生成备份注册表需要 python3（可在安装前手工装）"
     if [ -n "$BACKUP_REPO_ID" ] && ! repo_id_valid "$BACKUP_REPO_ID"; then
-        die "repo id 非法: $BACKUP_REPO_ID（只允许小写字母/数字/中划线，2-41 字符，例如 s3-wasabi / nfs-cn-1-backup；控制面登记时会按同一规则 400）"
+        die "repo id 非法: $BACKUP_REPO_ID（只允许小写字母/数字/中划线，2-41 字符，例如 s3-wasabi / nfs-cn-1；控制面登记时会按同一规则 400）"
     fi
 
     case "$BACKUP_BACKEND" in
@@ -769,7 +769,7 @@ if backend == "s3":
     }
 else:
     repo = {
-        "id": repo_id or ("nfs-" + region + "-backup"),
+        "id": repo_id or ("nfs-" + region),
         "type": "nfs",
         "region": region,
         "config": {"path": nfs_path},
