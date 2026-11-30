@@ -104,7 +104,7 @@ usage() {
   --username USER      login 用户名（密码/OAT 从 stdin 读）
   --env-file PATH      覆盖默认 $ENV_FILE
   --backup-backend K   workspace 备份后端: s3 | nfs | none（不给则交互选择）
-  --backup-repo-id ID  repo id（默认 s3-main / nfs-<region>）
+  --backup-repo-id ID  repo id（默认 s3-wasabi / nfs-<region>-backup）
   --backup-endpoint U  S3 endpoint（必须带 http(s)://）
   --backup-bucket B    S3 bucket
   --backup-prefix P    S3 prefix（默认 persistent/bot-workspaces）
@@ -393,7 +393,7 @@ collect_s3() {
     [ -n "$BACKUP_S3_BUCKET" ] || die "S3 bucket 不能为空"
     [ -n "$BACKUP_AK" ] || die "access key id 不能为空（也可用 DIGEN_BACKUP_AK 预置）"
     [ -n "$BACKUP_SK" ] || die "secret access key 不能为空（也可用 DIGEN_BACKUP_SK 预置）"
-    BACKUP_REPO_ID="${BACKUP_REPO_ID:-s3-main}"
+    BACKUP_REPO_ID="${BACKUP_REPO_ID:-s3-wasabi}"
 }
 
 collect_nfs() {
@@ -434,7 +434,7 @@ collect_nfs() {
         fi
     fi
 
-    BACKUP_REPO_ID="${BACKUP_REPO_ID:-nfs-$NODE_REGION}"
+    BACKUP_REPO_ID="${BACKUP_REPO_ID:-nfs-$NODE_REGION-backup}"
 }
 
 resolve_restic_password() {
@@ -597,6 +597,15 @@ PY
     ok "控制面登记 payload: $dest"
 }
 
+# repo id 是控制面 bot.backup_repos.id 与节点 backup-repos.json 的共同 key：
+# 落库后改不了（bot.workspace_backup.repo_id 是外键），控制面登记接口
+# （POST /api/v1/admin/bots/cloud/backup/repos）只接受
+# ^[a-z0-9][a-z0-9-]{1,40}$。所以生成时先按同一规则拦，别等 POST 被 400。
+# 命名约定 `<type>-<位置或角色>`：s3-wasabi / s3-mirror / nfs-cn-1-backup。
+repo_id_valid() {
+    [[ "$1" =~ ^[a-z0-9][a-z0-9-]{1,40}$ ]]
+}
+
 validate_backup_repos() {
     # 安装期严格模式：配置错误直接 die，别拖到第一次备份才暴露。
     local file="${DIGEN_BACKUP_REPOS_FILE:-}"
@@ -605,6 +614,11 @@ validate_backup_repos() {
     command -v python3 >/dev/null 2>&1 || die "缺少 python3，无法校验备份注册表"
     python3 -m json.tool "$file" >/dev/null 2>&1 || die "备份注册表不是合法 JSON: $file"
 
+    if [ -n "$id" ] && ! repo_id_valid "$id"; then
+        # 老装机可能已经有不合规的 id（大写/下划线）：升级时只提醒不拦，
+        # 因为 repo_id 已经写进 bot.workspace_backup，改名要人工迁移。
+        warn "repo id 不合规: $id（控制面只接受小写字母/数字/中划线，2-41 字符；登记时会 400）"
+    fi
     local restic="${DIGEN_RESTIC_BIN:-restic}"
     command -v "$restic" >/dev/null 2>&1 || die "缺少 $restic（--no-deps 时需自行安装）"
     if [ -z "${DIGEN_RESTIC_PASSWORD:-}" ]; then
@@ -736,6 +750,9 @@ ensure_backup_repos() {
     fi
     command -v python3 >/dev/null 2>&1 \
         || die "生成备份注册表需要 python3（可在安装前手工装）"
+    if [ -n "$BACKUP_REPO_ID" ] && ! repo_id_valid "$BACKUP_REPO_ID"; then
+        die "repo id 非法: $BACKUP_REPO_ID（只允许小写字母/数字/中划线，2-41 字符，例如 s3-wasabi / nfs-cn-1-backup；控制面登记时会按同一规则 400）"
+    fi
 
     case "$BACKUP_BACKEND" in
         s3|nfs)
@@ -747,7 +764,7 @@ import json, os, sys
 dest, backend, repo_id, region, endpoint, bucket, prefix, nfs_path = sys.argv[1:9]
 if backend == "s3":
     repo = {
-        "id": repo_id or "s3-main",
+        "id": repo_id or "s3-wasabi",
         "type": "s3",
         "region": "",
         "config": {
@@ -760,7 +777,7 @@ if backend == "s3":
     }
 else:
     repo = {
-        "id": repo_id or ("nfs-" + region),
+        "id": repo_id or ("nfs-" + region + "-backup"),
         "type": "nfs",
         "region": region,
         "config": {"path": nfs_path},
