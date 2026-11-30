@@ -191,6 +191,10 @@ ensure_apt_deps() {
     fi
     command -v curl >/dev/null 2>&1 || missing+=(curl ca-certificates)
     command -v logrotate >/dev/null 2>&1 || missing+=(logrotate)
+    # workspace 本地盘备份（DIGEN_BACKUP_REPOS_FILE 配置了才需要）。
+    if [ -n "${DIGEN_BACKUP_REPOS_FILE:-}" ]; then
+        command -v "${DIGEN_RESTIC_BIN:-restic}" >/dev/null 2>&1 || missing+=(restic)
+    fi
     if [ -n "${DIGEN_WORKSPACE_QUOTA_BYTES:-0}" ] && [ "${DIGEN_WORKSPACE_QUOTA_BYTES:-0}" != "0" ]; then
         command -v btrfs >/dev/null 2>&1 || missing+=(btrfs-progs)
     fi
@@ -293,6 +297,23 @@ ensure_env() {
     log "已生成配置: $ENV_FILE（token 已随机化，listen=$listen）"
 }
 
+ensure_backup_repos() {
+    # 备份注册表：设了 DIGEN_BACKUP_REPOS_FILE 但文件不存在时，从模板播种
+    # 一份草稿（与 ensure_env 生成 digen-bot.env 同一语义），管理员只需
+    # 编辑占位值。未设置 = 备份未启用，跳过。
+    [ -z "${DIGEN_BACKUP_REPOS_FILE:-}" ] && return 0
+    if [ -f "$DIGEN_BACKUP_REPOS_FILE" ]; then
+        log "保留现有备份注册表: $DIGEN_BACKUP_REPOS_FILE"
+        return 0
+    fi
+    local example="$SELF_DIR/backup-repos.example.json"
+    [ -f "$example" ] || example="$REL_DIR/backup-repos.example.json"
+    [ -f "$example" ] || die "找不到 backup-repos.example.json（release 包 / 部署仓库均应包含）"
+    install -m 0600 "$example" "$DIGEN_BACKUP_REPOS_FILE"
+    warn "已生成备份注册表草稿: $DIGEN_BACKUP_REPOS_FILE"
+    warn "请编辑其中的 endpoint / bucket / region / path，并在 $(dirname "$ENV_FILE")/digen-bot.env 里补凭证变量"
+}
+
 validate_env() {
     if [ "$AUTH_MODE" = "none" ]; then
         warn "DIGEN_AUTH_MODE=none：API 不鉴权，只能用于本机调试"
@@ -319,6 +340,16 @@ validate_env() {
     fi
     if [ -n "${DIGEN_AUDIT_LOG:-}" ]; then
         mkdir -p "$(dirname "$DIGEN_AUDIT_LOG")"
+    fi
+    # workspace 备份：注册表文件设置了就必须可读且是合法 JSON，否则节点
+    # 起来后备份端点全部 503，问题会被拖到第一次备份才暴露。
+    if [ -n "${DIGEN_BACKUP_REPOS_FILE:-}" ]; then
+        [ -r "$DIGEN_BACKUP_REPOS_FILE" ] || die "备份注册表不可读: $DIGEN_BACKUP_REPOS_FILE"
+        command -v python3 >/dev/null 2>&1 \
+            && ! python3 -m json.tool "$DIGEN_BACKUP_REPOS_FILE" >/dev/null 2>&1 \
+            && die "备份注册表不是合法 JSON: $DIGEN_BACKUP_REPOS_FILE"
+        [ -z "${DIGEN_RESTIC_PASSWORD:-}" ] \
+            && warn "DIGEN_RESTIC_PASSWORD 未设置：restic 仓库未加密，生产环境不建议"
     fi
 
     # install.sh 管理的是 $VM_DIR/base 下的标准布局；自定义 base 路径需要
@@ -462,6 +493,7 @@ install_release() {
     install -m 0644 "$REL_DIR/units/$NET_SERVICE" "$UNIT_DIR/$NET_SERVICE"
     install -d /etc/logrotate.d
     install -m 0644 "$REL_DIR/logrotate/digen-bot" /etc/logrotate.d/digen-bot
+    install_docker_net_integration
     systemctl daemon-reload
 
     local binver
@@ -469,6 +501,19 @@ install_release() {
         die "安装后的 digen-bot 无法执行（架构或动态库不匹配）"
     fi
     ok "文件安装完成: $binver"
+}
+
+install_docker_net_integration() {
+    # docker 启动时会重建 iptables 链并把 FORWARD policy 置 drop；VM 网段的
+    # 放行在 digen-bot 的 net-ensure 里（network.go ensureDockerForward）。
+    # 这里让 docker 每次（重）启动后补一次 net-ensure，幂等。
+    install -d "$UNIT_DIR/docker.service.d"
+    cat >"$UNIT_DIR/docker.service.d/digen-bot.conf" <<EOF
+[Service]
+# digen-bot 需要 Docker 的 DOCKER-USER 链放行 VM 网段；docker 每次启动
+# 重建链后补一次 net-ensure（幂等，docker 未装时该 drop-in 不生效）。
+ExecStartPost=$BIN_DIR/digen-bot net-ensure
+EOF
 }
 
 base_complete() {
@@ -658,6 +703,7 @@ cmd_install() {
     fetch_release
     ensure_env
     load_env
+    ensure_backup_repos
     validate_env
     ensure_dirs
     ensure_btrfs_quota
@@ -750,6 +796,8 @@ cmd_uninstall() {
     systemctl disable --now "$SERVICE" "$NET_SERVICE" >/dev/null 2>&1 || true
     warn "KillMode=process：正在运行的 QEMU 实例不会随 daemon 停止，需自行确认"
     rm -f "$UNIT_DIR/$SERVICE" "$UNIT_DIR/$NET_SERVICE"
+    rm -f "$UNIT_DIR/docker.service.d/digen-bot.conf"
+    rmdir "$UNIT_DIR/docker.service.d" 2>/dev/null || true
     systemctl daemon-reload
     rm -f "$BIN_DIR/digen-bot" "$BIN_DIR/digenctl" "$BIN_DIR/host-net.sh" "$BIN_DIR/digen-install"
     rm -f /etc/logrotate.d/digen-bot
