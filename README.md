@@ -19,7 +19,7 @@ sudo ./install.sh install --version v2026.11.13
 
 `login` 把凭据写到 `/etc/digen-bot/docker/config.json`。`install` 拉取上面两个镜像，校验 `SHA256SUMS`，安装 systemd 服务并做健康检查。
 
-节点配置在 `/etc/digen-bot/digen-bot.env`。脚本第一次运行时会生成它，并随机 `DIGEN_SERVICE_TOKEN` 和 `DIGEN_VIEWER_SECRET`。要改 `DIGEN_NODE_ID`、监听地址或 NAS 路径，在 `install` 之前写好这个文件，或者装完后改完再 `systemctl restart digen-bot`。
+节点配置在 `/etc/digen-bot/digen-bot.env`。脚本第一次运行时会生成它，并随机 `DIGEN_SERVICE_TOKEN` 和 `DIGEN_VIEWER_SECRET`。要改 `DIGEN_NODE_ID`、监听地址或 workspace 数据目录（`DIGEN_WORKSPACE_ROOT`，节点本地盘，guest 经 virtio-9p 挂载为 `/data`），在 `install` 之前写好这个文件，或者装完后改完再 `systemctl restart digen-bot`。
 
 默认 `DIGEN_LISTEN=0.0.0.0:8000`（所有网卡）。`/metrics` 不鉴权，所以请用防火墙 /
 安全组只放行可信网段；只想本机访问就设 `DIGEN_LISTEN=127.0.0.1:8000`。
@@ -85,7 +85,7 @@ export DIGEN_BACKUP_AK=... DIGEN_BACKUP_SK=... DIGEN_RESTIC_PASSWORD=...
 
 # 同 region 的第二个 NFS 节点（region 必填，repo id 默认 nfs-<region>-backup）
 sudo DIGEN_NODE_REGION=cn-1 ./install.sh install --version v2026.11.13 \
-  --backup-backend nfs --backup-nfs-path /srv/nas/backup/workspaces
+  --backup-backend nfs --backup-nfs-path /var/lib/digen/backup/workspaces
 ```
 
 要点：
@@ -100,7 +100,7 @@ sudo DIGEN_NODE_REGION=cn-1 ./install.sh install --version v2026.11.13 \
   只允许小写字母 / 数字 / 中划线、2-41 字符（`^[a-z0-9][a-z0-9-]{1,40}$`）：安装时按这个规则先校验，
   控制面 `POST /backup/repos` 也按同一规则 400。id 是控制面和节点共同的 key，落库后不能原地改
   （`bot.workspace_backup.repo_id` 是外键），历史上已有不合规 id 的老机器升级时只 warn。
-- NFS 后端不允许把备份目录放进 workspace 导出目录（guest 能写坏 restic repo）。
+- NFS 后端不允许把备份目录放进 workspace 主数据目录（备份会被卷进备份自身）。
 - `check` 会校验 restic 是否安装、密码是否配置、NFS region 是否一致、S3 endpoint 是否可达。
 
 ## 升级、检查、卸载

@@ -14,7 +14,9 @@
 #   <registry>/digen-vm-base:<version>       qcow2 + vmlinuz + initrd
 #
 # 默认 registry 是 docker.io/deppcyan，可在 deploy/digen-bot.env 或命令行覆盖。
-# 节点只需要 Docker（用于拉取制品）、QEMU、NFS server 和 nft/iptables。
+# 节点只需要 Docker（用于拉取制品）、QEMU 和 nft/iptables。
+# workspace 主数据在节点本地盘（DIGEN_WORKSPACE_ROOT，建议 btrfs），
+# guest 经 virtio-9p 挂载为 /data；S3 / NFS 只作为 restic 备份后端。
 set -euo pipefail
 
 # 解析 symlink，保证从任意路径调用时都能找到脚本旁边的 release 文件。
@@ -224,9 +226,6 @@ ensure_apt_deps() {
     qemu_img="${DIGEN_QEMU_IMG_BIN:-qemu-img}"
     command -v "$qemu" >/dev/null 2>&1 || missing+=(qemu-system-x86)
     command -v "$qemu_img" >/dev/null 2>&1 || missing+=(qemu-utils)
-    if [ "${DIGEN_MANAGE_NFS:-true}" = "true" ] && [ -z "${DIGEN_NFS_HOST:-}" ]; then
-        command -v exportfs >/dev/null 2>&1 || missing+=(nfs-kernel-server)
-    fi
     command -v curl >/dev/null 2>&1 || missing+=(curl ca-certificates)
     command -v logrotate >/dev/null 2>&1 || missing+=(logrotate)
     # workspace 本地盘备份：首次安装时 env 还没生成，按本次选择判断（NEED_RESTIC）。
@@ -291,13 +290,10 @@ load_env() {
     STATE_DIR="${DIGEN_STATE_DIR:-/var/lib/digen-bot}"
     VM_DIR="${DIGEN_VM_DIR:-$STATE_DIR/vm}"
     BASE_DIR="$VM_DIR/base"
-    NAS_ROOT="${DIGEN_NAS_ROOT:-/srv/nas/export/users}"
-    SNAPSHOT_ROOT="${DIGEN_SNAPSHOT_ROOT:-/srv/nas/snapshots}"
+    WORKSPACE_ROOT="${DIGEN_WORKSPACE_ROOT:-/var/lib/digen/workspaces}"
+    SNAPSHOT_ROOT="${DIGEN_SNAPSHOT_ROOT:-/var/lib/digen/snapshots}"
     LISTEN="${DIGEN_LISTEN:-0.0.0.0:8000}"
     AUTH_MODE="${DIGEN_AUTH_MODE:-token}"
-    MANAGE_NFS="${DIGEN_MANAGE_NFS:-true}"
-    NFS_HOST="${DIGEN_NFS_HOST:-}"
-    NFS_EXPORT_ROOT="${DIGEN_NFS_EXPORT_ROOT:-}"
 }
 
 # ---------------------------------------------------------------- backup
@@ -306,7 +302,7 @@ load_env() {
 # 必须成对配置（同 id / 同 region），否则节点回 404/409。设计见 digen-agent
 # docs/BOT_WORKSPACE_BACKUP.md；凭证只留在节点，控制面只存 repo 描述。
 
-# 归一化路径：realpath -m 不要求路径存在（NAS_ROOT 首次安装时可能还没建）。
+# 归一化路径：realpath -m 不要求路径存在（WORKSPACE_ROOT 首次安装时可能还没建）。
 normalize_path() {
     if command -v realpath >/dev/null 2>&1; then
         realpath -m "$1"
@@ -400,37 +396,33 @@ collect_nfs() {
     ask_value NODE_REGION "节点 region（必须与控制面 bot.nodes.region 一致）"
     [ -n "$NODE_REGION" ] || die "NFS 备份后端必须指定节点 region（DIGEN_NODE_REGION）"
 
-    local default_path nas_base real_path real_nas
-    nas_base="$(dirname "${DIGEN_NAS_ROOT:-/srv/nas/export/users}")"
-    if [ "${DIGEN_MANAGE_NFS:-true}" = "true" ] && [ -z "${DIGEN_NFS_HOST:-}" ]; then
-        # 本机就是 NFS server：repo 放 export 的兄弟目录，guest 看不到也改不了。
-        default_path="$nas_base/backup/workspaces"
-    else
-        # 外挂 NAS：repo 在宿主机挂载点上，必须已经挂好（否则会落到本地盘）。
-        default_path="/mnt/digen/backup/workspaces"
-    fi
+    local default_path ws_base real_path real_ws
+    # 默认放 workspace 本地盘的兄弟目录；生产应换成共享 NFS 挂载点（
+    # 同 region 节点共用，挂载由管理员在 fstab 里做好）。
+    ws_base="$(dirname "${DIGEN_WORKSPACE_ROOT:-/var/lib/digen/workspaces}")"
+    default_path="$ws_base/backup/workspaces"
     ask_value BACKUP_NFS_PATH "备份目录" "$default_path"
 
     real_path="$(normalize_path "$BACKUP_NFS_PATH")"
-    real_nas="$(normalize_path "${DIGEN_NAS_ROOT:-/srv/nas/export/users}")"
-    # 落在 workspace 导出目录里 = guest 能写坏 restic repo，必须拒绝。
-    if [ -n "$real_nas" ]; then
+    real_ws="$(normalize_path "${DIGEN_WORKSPACE_ROOT:-/var/lib/digen/workspaces}")"
+    # 落在 workspace 主数据目录里 = 备份会被卷进备份自身，必须拒绝。
+    if [ -n "$real_ws" ]; then
         case "$real_path/" in
-            "$real_nas"/*) die "备份目录不能位于 workspace 导出目录内：$BACKUP_NFS_PATH" ;;
+            "$real_ws"/*) die "备份目录不能位于 workspace 主数据目录内：$BACKUP_NFS_PATH" ;;
         esac
     fi
 
     if [ -d "$BACKUP_NFS_PATH" ]; then
         log "备份目录已存在: $BACKUP_NFS_PATH"
-    elif [ -n "${DIGEN_NFS_HOST:-}" ]; then
-        die "外挂 NAS 的备份目录不存在（挂载缺失？）: $BACKUP_NFS_PATH"
     else
         mkdir -p "$BACKUP_NFS_PATH"
         ok "已创建备份目录: $BACKUP_NFS_PATH"
     fi
-    if [ -n "${DIGEN_NFS_HOST:-}" ] && command -v mountpoint >/dev/null 2>&1; then
+    # 同 region 共用的备份目录应该是外挂 NFS 挂载点；不是挂载点时提醒，
+    # 避免运维以为有共享备份实际只写了本机目录。
+    if command -v mountpoint >/dev/null 2>&1; then
         if ! mountpoint -q "$BACKUP_NFS_PATH"; then
-            warn "$BACKUP_NFS_PATH 不是挂载点，确认备份没写到本地盘"
+            warn "$BACKUP_NFS_PATH 不是挂载点：这只是本机目录，其他节点读不到这里的备份"
         fi
     fi
 
@@ -843,8 +835,8 @@ validate_env() {
 ensure_dirs() {
     mkdir -p "$STATE_DIR" "$VM_DIR" "$BASE_DIR"
     chmod 0755 "$STATE_DIR" "$VM_DIR" "$BASE_DIR"
-    mkdir -p "$NAS_ROOT" "$SNAPSHOT_ROOT"
-    ensure_dir_with_perms "$NAS_ROOT"
+    mkdir -p "$WORKSPACE_ROOT" "$SNAPSHOT_ROOT"
+    ensure_dir_with_perms "$WORKSPACE_ROOT"
     ensure_dir_with_perms "$SNAPSHOT_ROOT"
 }
 
@@ -855,29 +847,21 @@ ensure_btrfs_quota() {
         warn "已配置 workspace 配额但缺少 btrfs 命令（btrfs-progs），跳过"
         return 0
     fi
-    if [ "$(stat -f -c %T "$NAS_ROOT" 2>/dev/null)" != "btrfs" ]; then
-        warn "$NAS_ROOT 不是 btrfs，workspace 配额不会生效"
+    if [ "$(stat -f -c %T "$WORKSPACE_ROOT" 2>/dev/null)" != "btrfs" ]; then
+        warn "$WORKSPACE_ROOT 不是 btrfs，workspace 配额不会生效"
         return 0
     fi
-    if btrfs qgroup show "$NAS_ROOT" >/dev/null 2>&1; then
-        log "btrfs quota 已启用: $NAS_ROOT"
+    if btrfs qgroup show "$WORKSPACE_ROOT" >/dev/null 2>&1; then
+        log "btrfs quota 已启用: $WORKSPACE_ROOT"
         return 0
     fi
-    log "启用 btrfs quota（可能触发 rescan）: $NAS_ROOT"
-    local cmd=(btrfs quota enable "$NAS_ROOT")
+    log "启用 btrfs quota（可能触发 rescan）: $WORKSPACE_ROOT"
+    local cmd=(btrfs quota enable "$WORKSPACE_ROOT")
     command -v timeout >/dev/null 2>&1 && cmd=(timeout 600 "${cmd[@]}")
-    "${cmd[@]}" || warn "btrfs quota enable 失败或超时；请手工执行: btrfs quota enable $NAS_ROOT"
+    "${cmd[@]}" || warn "btrfs quota enable 失败或超时；请手工执行: btrfs quota enable $WORKSPACE_ROOT"
 }
 
-ensure_nfs_server() {
-    [ "$MANAGE_NFS" = "true" ] || return 0
-    [ -z "$NFS_HOST" ] || { log "使用外部 NFS: $NFS_HOST"; return 0; }
-    command -v exportfs >/dev/null 2>&1 || return 0
-    if systemctl list-unit-files nfs-server.service >/dev/null 2>&1; then
-        systemctl enable --now nfs-server.service >/dev/null 2>&1 \
-            || warn "nfs-server.service 启动失败，请检查 NFS 配置"
-    fi
-}
+
 
 # ---------------------------------------------------------------- registry
 
@@ -1210,7 +1194,6 @@ cmd_install() {
     ensure_btrfs_quota
     install_release
     install_base
-    ensure_nfs_server
     write_deployed
     if [ "$NO_START" -eq 1 ]; then
         warn "--no-start：跳过服务启动与健康检查"
@@ -1266,7 +1249,7 @@ cmd_check() {
 
     log "检查目录与 base"
     local d
-    for d in "$STATE_DIR" "$VM_DIR" "$NAS_ROOT" "$SNAPSHOT_ROOT"; do
+    for d in "$STATE_DIR" "$VM_DIR" "$WORKSPACE_ROOT" "$SNAPSHOT_ROOT"; do
         [ -d "$d" ] && ok "$d" || { warn "目录不存在: $d"; failed=1; }
     done
     if [ -e "$BASE_DIR/current.qcow2" ] && [ -e "$BASE_DIR/current.vmlinuz" ] && [ -e "$BASE_DIR/current.initrd" ]; then
