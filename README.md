@@ -24,6 +24,66 @@ sudo ./install.sh install --version v2026.11.13
 默认 `DIGEN_LISTEN=0.0.0.0:8000`（所有网卡）。`/metrics` 不鉴权，所以请用防火墙 /
 安全组只放行可信网段；只想本机访问就设 `DIGEN_LISTEN=127.0.0.1:8000`。
 
+## workspace 备份后端（首次安装时选择）
+
+首次 `install` 会问一次备份存哪（节点本地盘才是 workspace 唯一读写路径，这里选的只是
+restic 备份后端）：
+
+```
+workspace 备份后端（节点本地盘 -> restic 增量备份；可跳过，后续再开）
+  1) S3 / S3 兼容（Wasabi 等）  推荐：全局可用，跨 region 迁移不受限
+  2) NFS 共享目录              同 region 节点共用；跨 region 迁移会被拒绝
+  3) 暂不启用                  备份端点 503，其它功能不受影响
+选择 [1/2/3]（默认 3）:
+```
+
+装完会生成：
+
+```
+/etc/digen-bot/backup-repos.json          节点侧 repo 注册表（0600）
+/etc/digen-bot/backup-repo-register.json  给控制面登记的 payload（0600）
+```
+
+**还差一步（脚本会提示）**：控制面 `digen-agent` 必须登记同一个 `repo_id`，否则节点收到
+`:backup` 请求会 404/409：
+
+```bash
+curl -X POST "$ADMIN/api/v1/admin/bots/cloud/backup/repos" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data @/etc/digen-bot/backup-repo-register.json
+```
+
+同时把节点的 region 改成与 repo 一致（S3 为全局，留空；NFS 必须同 region）。凭证（AK/SK、
+`DIGEN_RESTIC_PASSWORD`）只存在节点 `/etc/digen-bot/digen-bot.env`，不进数据库。
+
+同一 repo 的所有节点必须使用一致的 `DIGEN_RESTIC_PASSWORD`——迁移是“目标节点从 repo
+restore”，密码不一致等于备份在新节点上不可用。丢了密码 = 备份全部不可恢复，请进 vault。
+
+### 非交互 / 批量装机
+
+```bash
+sudo ./install.sh install --version v2026.11.13 \
+  --backup-backend s3 \
+  --backup-endpoint https://s3.ap-southeast-1.wasabisys.com \
+  --backup-bucket ribo-bot-backup-prod \
+  --backup-prefix persistent/bot-workspaces
+# AK/SK 与 restic 密码只从环境变量取（避免 ps/history 泄露）
+export DIGEN_BACKUP_AK=... DIGEN_BACKUP_SK=... DIGEN_RESTIC_PASSWORD=...
+
+# 同 region 的第二个 NFS 节点（region 必填，repo id 默认 nfs-<region>）
+sudo DIGEN_NODE_REGION=cn-1 ./install.sh install --version v2026.11.13 \
+  --backup-backend nfs --backup-nfs-path /srv/nas/backup/workspaces
+```
+
+要点：
+
+- 不给 `--backup-backend` 且非 TTY（CI / `curl | bash`）→ 按“不启用”处理，不会卡住。
+- 已存在 `backup-repos.json` 时升级/重装一律不覆盖，也不会再问；要换后端请先移走该文件。
+  （旧条目别删：`bot.workspace_backup.repo_id` 还指着它，删了历史快照 restore 不了。）
+- NFS 后端不允许把备份目录放进 workspace 导出目录（guest 能写坏 restic repo）。
+- `check` 会校验 restic 是否安装、密码是否配置、NFS region 是否一致、S3 endpoint 是否可达。
+
 ## 升级、检查、卸载
 
 ```bash

@@ -54,6 +54,22 @@ FORCE_BASE=0
 UPDATE_WORKSPACES=0
 PURGE=0
 
+# workspace 备份后端（首次 install 时选择；s3 | nfs | none | existing）。
+# 命令行参数优先，其次 DIGEN_* 环境变量；AK/SK 只走环境变量或隐藏输入。
+BACKUP_BACKEND=""
+BACKUP_REPO_ID=""
+BACKUP_S3_ENDPOINT=""
+BACKUP_S3_BUCKET=""
+BACKUP_S3_PREFIX=""
+BACKUP_S3_REGION=""
+BACKUP_NFS_PATH=""
+BACKUP_AK=""
+BACKUP_SK=""
+BACKUP_REPO_DEFAULT=1
+NODE_REGION=""
+BACKUP_REPOS_FILE=""
+NEED_RESTIC=0
+
 log()  { printf '\033[1;34m[digen]\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m[ ok ]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*" >&2; }
@@ -87,10 +103,24 @@ usage() {
   --no-start           只安装文件，不 enable/restart systemd
   --username USER      login 用户名（密码/OAT 从 stdin 读）
   --env-file PATH      覆盖默认 $ENV_FILE
+  --backup-backend K   workspace 备份后端: s3 | nfs | none（不给则交互选择）
+  --backup-repo-id ID  repo id（默认 s3-main / nfs-<region>）
+  --backup-endpoint U  S3 endpoint（必须带 http(s)://）
+  --backup-bucket B    S3 bucket
+  --backup-prefix P    S3 prefix（默认 persistent/bot-workspaces）
+  --backup-region R    S3 region（可选）
+  --backup-nfs-path P  NFS/本地目录 repo 路径（nfs 后端必填）
+  --backup-not-default 不把该 repo 设为本 region 的默认后端
   -h, --help           显示帮助
 
 环境:
   DIGEN_REGISTRY, DIGEN_ENV_FILE, DOCKER_CONFIG
+  DIGEN_BACKUP_BACKEND, DIGEN_BACKUP_REPO_ID, DIGEN_BACKUP_S3_ENDPOINT,
+  DIGEN_BACKUP_S3_BUCKET, DIGEN_BACKUP_S3_PREFIX, DIGEN_BACKUP_S3_REGION,
+  DIGEN_BACKUP_NFS_PATH, DIGEN_BACKUP_AK, DIGEN_BACKUP_SK,
+  DIGEN_NODE_REGION, DIGEN_RESTIC_PASSWORD
+
+  AK/SK 不接受命令行参数（避免 ps / history 泄露），只能用环境变量或交互输入。
 EOF
 }
 
@@ -112,6 +142,14 @@ while [ "$#" -gt 0 ]; do
         --no-start) NO_START=1 ;;
         --purge) PURGE=1 ;;
         --username) LOGIN_USER="${2:?--username 需要参数}"; shift ;;
+        --backup-backend) BACKUP_BACKEND="${2:?--backup-backend 需要参数}"; shift ;;
+        --backup-repo-id) BACKUP_REPO_ID="${2:?--backup-repo-id 需要参数}"; shift ;;
+        --backup-endpoint) BACKUP_S3_ENDPOINT="${2:?--backup-endpoint 需要参数}"; shift ;;
+        --backup-bucket) BACKUP_S3_BUCKET="${2:?--backup-bucket 需要参数}"; shift ;;
+        --backup-prefix) BACKUP_S3_PREFIX="${2:?--backup-prefix 需要参数}"; shift ;;
+        --backup-region) BACKUP_S3_REGION="${2:?--backup-region 需要参数}"; shift ;;
+        --backup-nfs-path) BACKUP_NFS_PATH="${2:?--backup-nfs-path 需要参数}"; shift ;;
+        --backup-not-default) BACKUP_REPO_DEFAULT=0 ;;
         -h|--help) usage; exit 0 ;;
         *) die "未知参数: $1（用 --help 查看用法）" ;;
     esac
@@ -191,9 +229,10 @@ ensure_apt_deps() {
     fi
     command -v curl >/dev/null 2>&1 || missing+=(curl ca-certificates)
     command -v logrotate >/dev/null 2>&1 || missing+=(logrotate)
-    # workspace 本地盘备份（DIGEN_BACKUP_REPOS_FILE 配置了才需要）。
-    if [ -n "${DIGEN_BACKUP_REPOS_FILE:-}" ]; then
+    # workspace 本地盘备份：首次安装时 env 还没生成，按本次选择判断（NEED_RESTIC）。
+    if [ "$NEED_RESTIC" -eq 1 ]; then
         command -v "${DIGEN_RESTIC_BIN:-restic}" >/dev/null 2>&1 || missing+=(restic)
+        command -v python3 >/dev/null 2>&1 || missing+=(python3)
     fi
     if [ -n "${DIGEN_WORKSPACE_QUOTA_BYTES:-0}" ] && [ "${DIGEN_WORKSPACE_QUOTA_BYTES:-0}" != "0" ]; then
         command -v btrfs >/dev/null 2>&1 || missing+=(btrfs-progs)
@@ -261,6 +300,363 @@ load_env() {
     NFS_EXPORT_ROOT="${DIGEN_NFS_EXPORT_ROOT:-}"
 }
 
+# ---------------------------------------------------------------- backup
+#
+# workspace 备份后端选择。节点侧的 backup-repos.json 与控制面的 bot.backup_repos
+# 必须成对配置（同 id / 同 region），否则节点回 404/409。设计见 digen-agent
+# docs/BOT_WORKSPACE_BACKUP.md；凭证只留在节点，控制面只存 repo 描述。
+
+# 归一化路径：realpath -m 不要求路径存在（NAS_ROOT 首次安装时可能还没建）。
+normalize_path() {
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m "$1"
+    elif command -v readlink >/dev/null 2>&1; then
+        readlink -f "$1" 2>/dev/null || printf '%s' "$1"
+    else
+        printf '%s' "$1"
+    fi
+}
+
+ask_value() {
+    local name="$1" prompt="$2" default="${3:-}" answer
+    if [ -n "${!name:-}" ]; then
+        printf '  %s: %s\n' "$prompt" "${!name}" >&2
+        return 0
+    fi
+    if [ -n "$default" ]; then
+        read -r -p "  $prompt [$default]: " answer || answer=""
+        answer="${answer:-$default}"
+    else
+        read -r -p "  $prompt: " answer || answer=""
+    fi
+    printf -v "$name" '%s' "$answer"
+}
+
+ask_secret() {
+    local name="$1" prompt="$2" answer
+    if [ -n "${!name:-}" ]; then
+        printf '  %s: ********（来自环境变量）\n' "$prompt" >&2
+        return 0
+    fi
+    printf '  %s（输入不回显）: ' "$prompt" >&2
+    IFS= read -rs answer || answer=""
+    printf '\n' >&2
+    printf -v "$name" '%s' "$answer"
+}
+
+choose_backup_backend() {
+    cat >&2 <<'EOF'
+
+[digen] workspace 备份后端（节点本地盘 -> restic 增量备份；可跳过，后续再开）
+  1) S3 / S3 兼容（Wasabi 等）  推荐：全局可用，跨 region 迁移不受限
+  2) NFS 共享目录              同 region 节点共用；跨 region 迁移会被拒绝
+  3) 暂不启用                  备份端点 503，其它功能不受影响
+EOF
+    local choice
+    read -r -p "选择 [1/2/3]（默认 3）: " choice || choice=""
+    case "${choice:-3}" in
+        1) BACKUP_BACKEND=s3 ;;
+        2) BACKUP_BACKEND=nfs ;;
+        3) BACKUP_BACKEND=none ;;
+        *) die "无效选择: $choice" ;;
+    esac
+}
+
+collect_s3() {
+    ask_value BACKUP_S3_ENDPOINT "S3 endpoint（如 https://s3.ap-southeast-1.wasabisys.com）"
+    ask_value BACKUP_S3_BUCKET "bucket"
+    ask_value BACKUP_S3_PREFIX "prefix" "persistent/bot-workspaces"
+    ask_value BACKUP_S3_REGION "S3 region（可空）"
+    ask_secret BACKUP_AK "access key id"
+    ask_secret BACKUP_SK "secret access key"
+
+    case "$BACKUP_S3_ENDPOINT" in
+        http://*|https://*) ;;
+        *) die "S3 endpoint 必须带 http(s)://：$BACKUP_S3_ENDPOINT" ;;
+    esac
+    [ -n "$BACKUP_S3_BUCKET" ] || die "S3 bucket 不能为空"
+    [ -n "$BACKUP_AK" ] || die "access key id 不能为空（也可用 DIGEN_BACKUP_AK 预置）"
+    [ -n "$BACKUP_SK" ] || die "secret access key 不能为空（也可用 DIGEN_BACKUP_SK 预置）"
+    BACKUP_REPO_ID="${BACKUP_REPO_ID:-s3-main}"
+}
+
+collect_nfs() {
+    ask_value NODE_REGION "节点 region（必须与控制面 bot.nodes.region 一致）"
+    [ -n "$NODE_REGION" ] || die "NFS 备份后端必须指定节点 region（DIGEN_NODE_REGION）"
+
+    local default_path nas_base real_path real_nas
+    nas_base="$(dirname "${DIGEN_NAS_ROOT:-/srv/nas/export/users}")"
+    if [ "${DIGEN_MANAGE_NFS:-true}" = "true" ] && [ -z "${DIGEN_NFS_HOST:-}" ]; then
+        # 本机就是 NFS server：repo 放 export 的兄弟目录，guest 看不到也改不了。
+        default_path="$nas_base/backup/workspaces"
+    else
+        # 外挂 NAS：repo 在宿主机挂载点上，必须已经挂好（否则会落到本地盘）。
+        default_path="/mnt/digen/backup/workspaces"
+    fi
+    ask_value BACKUP_NFS_PATH "备份目录" "$default_path"
+
+    real_path="$(normalize_path "$BACKUP_NFS_PATH")"
+    real_nas="$(normalize_path "${DIGEN_NAS_ROOT:-/srv/nas/export/users}")"
+    # 落在 workspace 导出目录里 = guest 能写坏 restic repo，必须拒绝。
+    if [ -n "$real_nas" ]; then
+        case "$real_path/" in
+            "$real_nas"/*) die "备份目录不能位于 workspace 导出目录内：$BACKUP_NFS_PATH" ;;
+        esac
+    fi
+
+    if [ -d "$BACKUP_NFS_PATH" ]; then
+        log "备份目录已存在: $BACKUP_NFS_PATH"
+    elif [ -n "${DIGEN_NFS_HOST:-}" ]; then
+        die "外挂 NAS 的备份目录不存在（挂载缺失？）: $BACKUP_NFS_PATH"
+    else
+        mkdir -p "$BACKUP_NFS_PATH"
+        ok "已创建备份目录: $BACKUP_NFS_PATH"
+    fi
+    if [ -n "${DIGEN_NFS_HOST:-}" ] && command -v mountpoint >/dev/null 2>&1; then
+        if ! mountpoint -q "$BACKUP_NFS_PATH"; then
+            warn "$BACKUP_NFS_PATH 不是挂载点，确认备份没写到本地盘"
+        fi
+    fi
+
+    BACKUP_REPO_ID="${BACKUP_REPO_ID:-nfs-$NODE_REGION}"
+}
+
+resolve_restic_password() {
+    DIGEN_RESTIC_PASSWORD="${DIGEN_RESTIC_PASSWORD:-}"
+    if [ -z "$DIGEN_RESTIC_PASSWORD" ]; then
+        printf '  restic 仓库密码（所有节点必须一致，输入不回显）: ' >&2
+        IFS= read -rs DIGEN_RESTIC_PASSWORD || DIGEN_RESTIC_PASSWORD=""
+        printf '\n' >&2
+    fi
+    [ -n "$DIGEN_RESTIC_PASSWORD" ] || die "restic 仓库密码不能为空（丢失 = 全部备份不可恢复）"
+}
+
+resolve_backup_backend() {
+    # 命令行 > 环境变量；都没有才算“用户没选”。
+    BACKUP_BACKEND="${BACKUP_BACKEND:-${DIGEN_BACKUP_BACKEND:-}}"
+    BACKUP_REPO_ID="${BACKUP_REPO_ID:-${DIGEN_BACKUP_REPO_ID:-}}"
+    BACKUP_S3_ENDPOINT="${BACKUP_S3_ENDPOINT:-${DIGEN_BACKUP_S3_ENDPOINT:-}}"
+    BACKUP_S3_BUCKET="${BACKUP_S3_BUCKET:-${DIGEN_BACKUP_S3_BUCKET:-}}"
+    BACKUP_S3_PREFIX="${BACKUP_S3_PREFIX:-${DIGEN_BACKUP_S3_PREFIX:-}}"
+    BACKUP_S3_REGION="${BACKUP_S3_REGION:-${DIGEN_BACKUP_S3_REGION:-}}"
+    BACKUP_NFS_PATH="${BACKUP_NFS_PATH:-${DIGEN_BACKUP_NFS_PATH:-}}"
+    BACKUP_AK="${BACKUP_AK:-${DIGEN_BACKUP_AK:-${WASABI_BACKUP_AK:-}}}"
+    BACKUP_SK="${BACKUP_SK:-${DIGEN_BACKUP_SK:-${WASABI_BACKUP_SK:-}}}"
+    NODE_REGION="${NODE_REGION:-${DIGEN_NODE_REGION:-}}"
+
+    local configured="${DIGEN_BACKUP_REPOS_FILE:-}"
+    if [ -n "$configured" ] && [ -f "$configured" ]; then
+        # 已配过就不骚扰升级；换后端需要显式操作（保留旧条目，避免历史快照 restore 不了）。
+        case "$BACKUP_BACKEND" in
+            s3|nfs) warn "已存在备份注册表 $configured，本次不覆盖；换后端请先备份并移走该文件" ;;
+            none) warn "备份已配置（$configured），--backup-backend none 不会关闭；需手工移走该文件并注释 DIGEN_BACKUP_REPOS_FILE" ;;
+        esac
+        BACKUP_BACKEND=existing
+        BACKUP_REPOS_FILE="$configured"
+        NEED_RESTIC=1
+        log "保留现有备份配置: $configured"
+        return 0
+    fi
+
+    if [ -z "$BACKUP_BACKEND" ]; then
+        if [ -f "$ENV_FILE" ]; then
+            # 已有节点不该在每次 upgrade 时被追问；要补配后端显式传 --backup-backend。
+            BACKUP_BACKEND=none
+            log "workspace 备份: 未启用（已有配置；启用请加 --backup-backend s3|nfs）"
+            return 0
+        fi
+        if [ -t 0 ]; then
+            choose_backup_backend
+        else
+            BACKUP_BACKEND=none
+            warn "非交互安装且未指定 --backup-backend，跳过 workspace 备份配置"
+        fi
+    fi
+
+    case "$BACKUP_BACKEND" in
+        none)
+            BACKUP_REPOS_FILE=""
+            log "workspace 备份: 未启用（备份端点返回 503）" ;;
+        s3|nfs)
+            BACKUP_REPOS_FILE="$(dirname "$ENV_FILE")/backup-repos.json"
+            NEED_RESTIC=1
+            if [ "$BACKUP_BACKEND" = "s3" ]; then collect_s3; else collect_nfs; fi
+            resolve_restic_password ;;
+        *)
+            die "backup-backend 只能是 s3 / nfs / none：$BACKUP_BACKEND" ;;
+    esac
+}
+
+# 替换或追加 env 键；用 ENVIRON 传值，避免 awk -v 解释转义序列。
+set_env_var() {
+    local file="$1" key="$2" value="$3" tmp="$1.new"
+    # umask 077：临时文件里含 restic 密码 / AK，落盘瞬间也不能是全局可读。
+    if ! ( umask 077; KEY="$key" VALUE="$value" awk '
+        BEGIN { done = 0 }
+        index($0, ENVIRON["KEY"] "=") == 1 || index($0, "#" ENVIRON["KEY"] "=") == 1 {
+            if (!done) { print ENVIRON["KEY"] "=" ENVIRON["VALUE"]; done = 1 }
+            next
+        }
+        { print }
+        END { if (!done) print ENVIRON["KEY"] "=" ENVIRON["VALUE"] }
+    ' "$file" >"$tmp" ); then
+        rm -f "$tmp"
+        die "写入配置文件失败: $file"
+    fi
+    mv -f "$tmp" "$file"
+}
+
+write_backup_env() {
+    local file="$1"
+    set_env_var "$file" DIGEN_BACKUP_REPOS_FILE "$BACKUP_REPOS_FILE"
+    case "$BACKUP_BACKEND" in
+        s3)
+            set_env_var "$file" DIGEN_BACKUP_S3_ENDPOINT "$BACKUP_S3_ENDPOINT"
+            set_env_var "$file" DIGEN_BACKUP_S3_BUCKET "$BACKUP_S3_BUCKET"
+            set_env_var "$file" DIGEN_BACKUP_S3_PREFIX "$BACKUP_S3_PREFIX"
+            set_env_var "$file" DIGEN_BACKUP_AK "$BACKUP_AK"
+            set_env_var "$file" DIGEN_BACKUP_SK "$BACKUP_SK"
+            if [ -n "$BACKUP_S3_REGION" ]; then
+                set_env_var "$file" DIGEN_BACKUP_S3_REGION "$BACKUP_S3_REGION"
+            fi ;;
+        nfs)
+            set_env_var "$file" DIGEN_NODE_REGION "$NODE_REGION" ;;
+    esac
+    if [ -n "${DIGEN_RESTIC_PASSWORD:-}" ]; then
+        set_env_var "$file" DIGEN_RESTIC_PASSWORD "$DIGEN_RESTIC_PASSWORD"
+    fi
+}
+
+# 输出 id\x1f type\x1f region\x1f extra（s3=bucket，nfs=path），供校验/展示复用。
+backup_repos_entries() {
+    python3 - "$1" <<'PY'
+import json, sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    repos = json.load(fh).get("repos", [])
+for repo in repos:
+    config = repo.get("config") or {}
+    extra = config.get("bucket", "") if repo.get("type") == "s3" else config.get("path", "")
+    # \x1f 而不是 tab：tab 属于 IFS 空白，连续 tab 会被 read 折叠，空 region 会串列。
+    print("{}\x1f{}\x1f{}\x1f{}".format(
+        repo.get("id", ""), repo.get("type", ""), repo.get("region", ""), extra
+    ))
+PY
+}
+
+# 控制面只存 repo 描述：把 *_env 这类凭证引用字段剔掉。
+write_control_plane_payload() {
+    local src="$1" dest
+    dest="$(dirname "$ENV_FILE")/backup-repo-register.json"
+    python3 - "$src" "$dest" "$BACKUP_REPO_DEFAULT" <<'PY'
+import json, os, sys
+
+src, dest, is_default = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+with open(src, encoding="utf-8") as fh:
+    repos = json.load(fh).get("repos", [])
+out = []
+for repo in repos:
+    config = {k: v for k, v in (repo.get("config") or {}).items() if not k.endswith("_env")}
+    out.append({
+        "id": repo["id"],
+        "type": repo["type"],
+        "region": repo.get("region", ""),
+        "config": config,
+        "is_default": is_default,
+        "enabled": True,
+    })
+payload = out[0] if len(out) == 1 else {"repos": out}
+fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+PY
+    chmod 0600 "$dest"
+    ok "控制面登记 payload: $dest"
+}
+
+validate_backup_repos() {
+    # 安装期严格模式：配置错误直接 die，别拖到第一次备份才暴露。
+    local file="${DIGEN_BACKUP_REPOS_FILE:-}"
+    [ -n "$file" ] || return 0
+    [ -r "$file" ] || die "备份注册表不可读: $file"
+    command -v python3 >/dev/null 2>&1 || die "缺少 python3，无法校验备份注册表"
+    python3 -m json.tool "$file" >/dev/null 2>&1 || die "备份注册表不是合法 JSON: $file"
+
+    local restic="${DIGEN_RESTIC_BIN:-restic}"
+    command -v "$restic" >/dev/null 2>&1 || die "缺少 $restic（--no-deps 时需自行安装）"
+    if [ -z "${DIGEN_RESTIC_PASSWORD:-}" ]; then
+        warn "DIGEN_RESTIC_PASSWORD 未设置：restic 仓库未加密，生产环境不建议"
+    fi
+
+    local id type region extra
+    while IFS=$'\x1f' read -r id type region extra; do
+        [ -n "$id" ] || continue
+        case "$type" in
+            s3|nfs) ;;
+            *) die "repo $id 的 type 非法: $type（只能是 s3 / nfs）" ;;
+        esac
+        if [ "$type" = "nfs" ] && [ "$region" != "${DIGEN_NODE_REGION:-}" ]; then
+            die "repo $id 是 nfs 且 region='$region'，节点 DIGEN_NODE_REGION='${DIGEN_NODE_REGION:-}'；节点会拒绝写备份"
+        fi
+        ok "备份 repo: $id ($type${region:+, region=$region})"
+    done < <(backup_repos_entries "$file")
+}
+
+check_backup() {
+    local file="${DIGEN_BACKUP_REPOS_FILE:-}"
+    log "检查 workspace 备份"
+    if [ -z "$file" ]; then
+        log "未启用（DIGEN_BACKUP_REPOS_FILE 为空，备份端点返回 503）"
+        return 0
+    fi
+    local failed=0 restic
+    restic="${DIGEN_RESTIC_BIN:-restic}"
+    if [ -r "$file" ]; then ok "备份注册表: $file"; else warn "备份注册表不可读: $file"; failed=1; fi
+    if command -v "$restic" >/dev/null 2>&1; then
+        ok "$restic: $("$restic" version 2>/dev/null | head -1)"
+    else
+        warn "缺少 $restic"; failed=1
+    fi
+    if [ -n "${DIGEN_RESTIC_PASSWORD:-}" ]; then
+        ok "restic 密码已配置"
+    else
+        warn "DIGEN_RESTIC_PASSWORD 未设置：仓库未加密"
+    fi
+    if [ -r "$file" ] && command -v python3 >/dev/null 2>&1 \
+        && python3 -m json.tool "$file" >/dev/null 2>&1; then
+        local id type region extra
+        while IFS=$'\x1f' read -r id type region extra; do
+            [ -n "$id" ] || continue
+            if [ "$type" = "nfs" ]; then
+                if [ "$region" != "${DIGEN_NODE_REGION:-}" ]; then
+                    warn "repo $id: region='$region' 与节点 region='${DIGEN_NODE_REGION:-}' 不一致（备份会被拒绝）"
+                    failed=1
+                elif [ -d "$extra" ]; then
+                    ok "repo $id (nfs, region=$region, path=$extra)"
+                else
+                    warn "repo $id: 备份目录不存在或未挂载: $extra"; failed=1
+                fi
+            else
+                ok "repo $id (s3, bucket=$extra)"
+            fi
+        done < <(backup_repos_entries "$file")
+    fi
+    if [ -n "${DIGEN_BACKUP_S3_ENDPOINT:-}" ] && command -v curl >/dev/null 2>&1; then
+        local code
+        code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' \
+            "${DIGEN_BACKUP_S3_ENDPOINT%/}/${DIGEN_BACKUP_S3_BUCKET:-}" || true)"
+        case "$code" in
+            000|"") warn "S3 endpoint 不可达: $DIGEN_BACKUP_S3_ENDPOINT（检查网络/防火墙）" ;;
+            *) ok "S3 endpoint 可达: HTTP $code" ;;
+        esac
+    fi
+    if [ -f "$(dirname "$ENV_FILE")/backup-repo-register.json" ]; then
+        log "控制面登记需人工确认: bot.backup_repos 要有同 id、is_default 与 region 一致"
+    fi
+    return "$failed"
+}
+
 ensure_env() {
     local env_dir
     env_dir="$(dirname "$ENV_FILE")"
@@ -269,6 +665,12 @@ ensure_env() {
 
     if [ -f "$ENV_FILE" ]; then
         log "保留现有配置: $ENV_FILE"
+        # 已有节点上显式启用备份：只补备份相关键，其它配置原样保留。
+        if [ "$NEED_RESTIC" -eq 1 ] && [ "$BACKUP_BACKEND" != "existing" ]; then
+            write_backup_env "$ENV_FILE"
+            chmod 0600 "$ENV_FILE"
+            log "已写入备份配置: $ENV_FILE"
+        fi
         return
     fi
 
@@ -292,26 +694,71 @@ ensure_env() {
     fi
     # env.example 缺这一行时补上，保证默认值不依赖模板版本。
     grep -q '^DIGEN_LISTEN=' "$tmp" || printf 'DIGEN_LISTEN=%s\n' "$listen" >>"$tmp"
+    # 备份后端：把本次选择写进新生成的 env（upgrade 走“保留现有配置”分支，不会到这里）。
+    if [ "$NEED_RESTIC" -eq 1 ]; then
+        write_backup_env "$tmp"
+    fi
     chmod 0600 "$tmp"
     mv "$tmp" "$ENV_FILE"
     log "已生成配置: $ENV_FILE（token 已随机化，listen=$listen）"
 }
 
 ensure_backup_repos() {
-    # 备份注册表：设了 DIGEN_BACKUP_REPOS_FILE 但文件不存在时，从模板播种
-    # 一份草稿（与 ensure_env 生成 digen-bot.env 同一语义），管理员只需
-    # 编辑占位值。未设置 = 备份未启用，跳过。
+    # 备份注册表：首次安装按向导答案生成；已存在则永不覆盖（远端快照的
+    # repo_id 还指着旧条目，删/改会让历史备份 restore 不了）。
     [ -z "${DIGEN_BACKUP_REPOS_FILE:-}" ] && return 0
+    mkdir -p "$(dirname "$DIGEN_BACKUP_REPOS_FILE")"
     if [ -f "$DIGEN_BACKUP_REPOS_FILE" ]; then
         log "保留现有备份注册表: $DIGEN_BACKUP_REPOS_FILE"
         return 0
     fi
-    local example="$SELF_DIR/backup-repos.example.json"
-    [ -f "$example" ] || example="$REL_DIR/backup-repos.example.json"
-    [ -f "$example" ] || die "找不到 backup-repos.example.json（release 包 / 部署仓库均应包含）"
-    install -m 0600 "$example" "$DIGEN_BACKUP_REPOS_FILE"
-    warn "已生成备份注册表草稿: $DIGEN_BACKUP_REPOS_FILE"
-    warn "请编辑其中的 endpoint / bucket / region / path，并在 $(dirname "$ENV_FILE")/digen-bot.env 里补凭证变量"
+    command -v python3 >/dev/null 2>&1 \
+        || die "生成备份注册表需要 python3（可在安装前手工装）"
+
+    case "$BACKUP_BACKEND" in
+        s3|nfs)
+            python3 - "$BACKUP_REPOS_FILE" "$BACKUP_BACKEND" "$BACKUP_REPO_ID" \
+                "${NODE_REGION:-}" "$BACKUP_S3_ENDPOINT" "$BACKUP_S3_BUCKET" \
+                "$BACKUP_S3_PREFIX" "$BACKUP_NFS_PATH" <<'PY'
+import json, os, sys
+
+dest, backend, repo_id, region, endpoint, bucket, prefix, nfs_path = sys.argv[1:9]
+if backend == "s3":
+    repo = {
+        "id": repo_id or "s3-main",
+        "type": "s3",
+        "region": "",
+        "config": {
+            "endpoint": endpoint,
+            "bucket": bucket,
+            "prefix": prefix,
+            "access_key_env": "DIGEN_BACKUP_AK",
+            "secret_key_env": "DIGEN_BACKUP_SK",
+        },
+    }
+else:
+    repo = {
+        "id": repo_id or ("nfs-" + region),
+        "type": "nfs",
+        "region": region,
+        "config": {"path": nfs_path},
+    }
+fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    json.dump({"repos": [repo]}, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+PY
+            ok "备份注册表: $DIGEN_BACKUP_REPOS_FILE"
+            write_control_plane_payload "$DIGEN_BACKUP_REPOS_FILE" ;;
+        *)
+            # 非向导场景（手工设了 DIGEN_BACKUP_REPOS_FILE）：仍然播种一份模板草稿。
+            local example="$SELF_DIR/backup-repos.example.json"
+            [ -f "$example" ] || example="${REL_DIR:-}/backup-repos.example.json"
+            [ -f "$example" ] || die "找不到 backup-repos.example.json（release 包 / 部署仓库均应包含）"
+            install -m 0600 "$example" "$DIGEN_BACKUP_REPOS_FILE"
+            warn "已生成备份注册表草稿: $DIGEN_BACKUP_REPOS_FILE"
+            warn "请编辑其中的 endpoint / bucket / region / path，并在 $ENV_FILE 里补凭证变量" ;;
+    esac
 }
 
 validate_env() {
@@ -341,16 +788,7 @@ validate_env() {
     if [ -n "${DIGEN_AUDIT_LOG:-}" ]; then
         mkdir -p "$(dirname "$DIGEN_AUDIT_LOG")"
     fi
-    # workspace 备份：注册表文件设置了就必须可读且是合法 JSON，否则节点
-    # 起来后备份端点全部 503，问题会被拖到第一次备份才暴露。
-    if [ -n "${DIGEN_BACKUP_REPOS_FILE:-}" ]; then
-        [ -r "$DIGEN_BACKUP_REPOS_FILE" ] || die "备份注册表不可读: $DIGEN_BACKUP_REPOS_FILE"
-        command -v python3 >/dev/null 2>&1 \
-            && ! python3 -m json.tool "$DIGEN_BACKUP_REPOS_FILE" >/dev/null 2>&1 \
-            && die "备份注册表不是合法 JSON: $DIGEN_BACKUP_REPOS_FILE"
-        [ -z "${DIGEN_RESTIC_PASSWORD:-}" ] \
-            && warn "DIGEN_RESTIC_PASSWORD 未设置：restic 仓库未加密，生产环境不建议"
-    fi
+    validate_backup_repos()
 
     # install.sh 管理的是 $VM_DIR/base 下的标准布局；自定义 base 路径需要
     # 自己准备镜像，脚本不应静默写错位置。
@@ -655,6 +1093,21 @@ run_update_workspaces() {
     "$script" --yes
 }
 
+backup_summary_line() {
+    local file="${DIGEN_BACKUP_REPOS_FILE:-}" id type region extra
+    if [ -z "$file" ]; then
+        printf '%s' "未启用（备份端点 503）"
+        return 0
+    fi
+    [ -r "$file" ] || { printf '%s' "$file（不可读）"; return 0; }
+    while IFS=$'\x1f' read -r id type region extra; do
+        [ -n "$id" ] || continue
+        printf '%s (%s, %s)' "$id" "$type" "${region:-全局}"
+        return 0
+    done < <(backup_repos_entries "$file" 2>/dev/null)
+    printf '%s' "$file"
+}
+
 summary() {
     cat <<EOF
 
@@ -665,10 +1118,18 @@ summary() {
   config  : $ENV_FILE
   state   : $STATE_DIR
   base    : $BASE_DIR/current.qcow2
+  backup  : $(backup_summary_line)
   listen  : $LISTEN
   logs    : journalctl -u $SERVICE -f
   audit   : ${DIGEN_AUDIT_LOG:-<disabled>}
 EOF
+    if [ -f "$(dirname "$ENV_FILE")/backup-repo-register.json" ]; then
+        warn "还差一步：控制面必须登记同一个 repo_id，否则 :backup 会 404/409"
+        printf '  POST <control-plane>/api/v1/admin/bots/cloud/backup/repos  < %s\n' \
+            "$(dirname "$ENV_FILE")/backup-repo-register.json"
+        printf '  并把该节点的 region 设为 %s（S3 后端用全局空 region）\n' \
+            "${DIGEN_NODE_REGION:-\"\"}"
+    fi
 }
 
 # ---------------------------------------------------------------- commands
@@ -697,6 +1158,7 @@ cmd_install() {
     check_root
     preload_env
     resolve_version
+    resolve_backup_backend
     ensure_docker
     ensure_apt_deps
     ensure_kvm_module
@@ -761,6 +1223,8 @@ cmd_check() {
         warn "service token 未配置"; failed=1
     fi
 
+    check_backup || failed=1
+
     log "检查目录与 base"
     local d
     for d in "$STATE_DIR" "$VM_DIR" "$NAS_ROOT" "$SNAPSHOT_ROOT"; do
@@ -804,6 +1268,9 @@ cmd_uninstall() {
     if [ "$PURGE" -eq 1 ]; then
         warn "--purge：删除 state / base / env（不可恢复）"
         rm -rf "${DIGEN_STATE_DIR:-/var/lib/digen-bot}" "$ENV_DIR"
+        if [ -n "${DIGEN_BACKUP_REPOS_FILE:-}" ]; then
+            warn "远端 restic 备份不会被删除；重装需同样的 repo 配置和 DIGEN_RESTIC_PASSWORD 才能恢复"
+        fi
     fi
     ok "卸载完成"
 }
