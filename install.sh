@@ -441,7 +441,12 @@ resolve_restic_password() {
     DIGEN_RESTIC_PASSWORD="${DIGEN_RESTIC_PASSWORD:-}"
     if [ -z "$DIGEN_RESTIC_PASSWORD" ]; then
         [ -t 0 ] || die "非交互安装缺少 DIGEN_RESTIC_PASSWORD（所有节点必须一致）"
-        printf '  restic 仓库密码（所有节点必须一致，输入不回显）: ' >&2
+        cat >&2 <<'EOF'
+  restic 仓库口令：备份在桶里是加密的，这串就是解密钥匙（不是 S3 secret key）。
+  同一个 repo 的所有节点必须完全一致；丢了 = 备份全部不可恢复，请存进 vault。
+  首个节点：openssl rand -base64 24 生成后保存；其它节点：粘贴同一串，不要重新生成。
+EOF
+        printf '  restic 仓库密码（输入不回显）: ' >&2
         IFS= read -rs DIGEN_RESTIC_PASSWORD || DIGEN_RESTIC_PASSWORD=""
         printf '\n' >&2
     fi
@@ -603,7 +608,7 @@ validate_backup_repos() {
     local restic="${DIGEN_RESTIC_BIN:-restic}"
     command -v "$restic" >/dev/null 2>&1 || die "缺少 $restic（--no-deps 时需自行安装）"
     if [ -z "${DIGEN_RESTIC_PASSWORD:-}" ]; then
-        warn "DIGEN_RESTIC_PASSWORD 未设置：restic 仓库未加密，生产环境不建议"
+        warn "DIGEN_RESTIC_PASSWORD 未设置：首次备份会因缺少 restic 仓库口令而失败"
     fi
 
     local id type region extra
@@ -638,7 +643,7 @@ check_backup() {
     if [ -n "${DIGEN_RESTIC_PASSWORD:-}" ]; then
         ok "restic 密码已配置"
     else
-        warn "DIGEN_RESTIC_PASSWORD 未设置：仓库未加密"
+        warn "DIGEN_RESTIC_PASSWORD 未设置：首次备份会因缺少 restic 仓库口令而失败"
     fi
     if [ -r "$file" ] && command -v python3 >/dev/null 2>&1 \
         && python3 -m json.tool "$file" >/dev/null 2>&1; then
