@@ -368,15 +368,40 @@ EOF
     esac
 }
 
+choose_s3_bucket() {
+    local def_bucket="ribo-bot-backup-prod" test_bucket="ribo-bot-backup-test" choice
+    # 命令行 / 环境变量已指定时不再追问。
+    if [ -n "${BACKUP_S3_BUCKET:-}" ]; then
+        printf '  bucket: %s\n' "$BACKUP_S3_BUCKET" >&2
+        return 0
+    fi
+    # 非交互（CI / curl | bash）不能 read，取生产桶默认值。
+    if [ ! -t 0 ]; then
+        BACKUP_S3_BUCKET="$def_bucket"
+        printf '  bucket: %s（非交互，取默认值）\n' "$BACKUP_S3_BUCKET" >&2
+        return 0
+    fi
+    cat >&2 <<EOF
+  选择 bucket：
+    1) $def_bucket（生产备份桶）
+    2) $test_bucket（测试备份桶）
+EOF
+    read -r -p "  选择 [1/2]（默认 1）: " choice || choice=""
+    case "${choice:-1}" in
+        1) BACKUP_S3_BUCKET="$def_bucket" ;;
+        2) BACKUP_S3_BUCKET="$test_bucket" ;;
+        *) die "无效选择: $choice（1=生产桶，2=测试桶）" ;;
+    esac
+}
+
 collect_s3() {
     # 默认值 = Wasabi 新加坡 + 生产备份桶；回车接受，非交互（EOF）也走默认。
     local def_endpoint="https://s3.ap-southeast-1.wasabisys.com"
-    local def_bucket="ribo-bot-backup-prod"
     local def_prefix="persistent/bot-workspaces"
     local def_region="ap-southeast-1"
 
     ask_value BACKUP_S3_ENDPOINT "S3 endpoint（回车用 Wasabi 新加坡）" "$def_endpoint"
-    ask_value BACKUP_S3_BUCKET "bucket（回车用生产备份桶）" "$def_bucket"
+    choose_s3_bucket
     ask_value BACKUP_S3_PREFIX "prefix" "$def_prefix"
     ask_value BACKUP_S3_REGION "S3 region" "$def_region"
     ask_secret BACKUP_AK "access key id"
@@ -685,6 +710,32 @@ check_backup() {
     return "$failed"
 }
 
+resolve_listen() {
+    # 已有配置不重问：升级保留现有 DIGEN_LISTEN。
+    [ -f "$ENV_FILE" ] && return 0
+    # 环境变量显式指定时优先（含完整 host:port）。
+    if [ -n "${DIGEN_LISTEN:-}" ]; then
+        LISTEN="$DIGEN_LISTEN"
+        printf '  API 监听: %s（来自 DIGEN_LISTEN）\n' "$LISTEN" >&2
+        return 0
+    fi
+
+    local host="0.0.0.0" port="8000"
+    if [ -t 0 ]; then
+        read -r -p "  API 端口 [8000]（回车用默认，绑定 $host；也可输入其它端口）: " port || port=""
+        port="${port:-8000}"
+    else
+        printf '  API 端口: 8000（非交互，取默认值）\n' >&2
+    fi
+    case "$port" in
+        ''|*[!0-9]*) die "API 端口必须是 1-65535 的数字：$port" ;;
+    esac
+    if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        die "API 端口超出范围（1-65535）：$port"
+    fi
+    LISTEN="$host:$port"
+}
+
 ensure_env() {
     local env_dir
     env_dir="$(dirname "$ENV_FILE")"
@@ -709,8 +760,8 @@ ensure_env() {
     local token viewer listen tmp
     token="$(make_secret)"
     viewer="$(make_secret)"
-    # 默认对外监听；首次安装前可用 DIGEN_LISTEN=127.0.0.1:8000 收回到本机。
-    listen="${DIGEN_LISTEN:-0.0.0.0:8000}"
+    # 首次安装时由 resolve_listen 询问端口；非交互默认 0.0.0.0:8000。
+    listen="${LISTEN:-${DIGEN_LISTEN:-0.0.0.0:8000}}"
     tmp="$(mktemp "$env_dir/.digen-bot.env.XXXXXX")"
     if ! sed \
         -e "s|^DIGEN_LISTEN=.*|DIGEN_LISTEN=$listen|" \
@@ -807,7 +858,7 @@ validate_env() {
     esac
     case "${LISTEN%:*}" in
         ""|"0.0.0.0"|"::"|"[::]"|"*")
-            warn "API 监听 $LISTEN（对外暴露）：/metrics 不鉴权，请用防火墙或内网边界限制 8000"
+            warn "API 监听 $LISTEN（对外暴露）：/metrics 不鉴权，请用防火墙或内网边界限制 ${LISTEN##*:}"
             ;;
     esac
     if [ -n "${DIGEN_TLS_CERT:-}" ] || [ -n "${DIGEN_TLS_KEY:-}" ]; then
@@ -1182,6 +1233,7 @@ cmd_install() {
     preload_env
     resolve_version
     resolve_backup_backend
+    resolve_listen
     ensure_docker
     ensure_apt_deps
     ensure_kvm_module

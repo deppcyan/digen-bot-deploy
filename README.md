@@ -21,8 +21,11 @@ sudo ./install.sh install --version v2026.11.13
 
 节点配置在 `/etc/digen-bot/digen-bot.env`。脚本第一次运行时会生成它，并随机 `DIGEN_SERVICE_TOKEN` 和 `DIGEN_VIEWER_SECRET`。要改 `DIGEN_NODE_ID`、监听地址或 workspace 数据目录（`DIGEN_WORKSPACE_ROOT`，节点本地盘，guest 经 virtio-9p 挂载为 `/data`），在 `install` 之前写好这个文件，或者装完后改完再 `systemctl restart digen-bot`。
 
-默认 `DIGEN_LISTEN=0.0.0.0:8000`（所有网卡）。`/metrics` 不鉴权，所以请用防火墙 /
-安全组只放行可信网段；只想本机访问就设 `DIGEN_LISTEN=127.0.0.1:8000`。
+首次 `install` 会询问 API 端口，默认 `8000`（绑定 `0.0.0.0`，所有网卡）。直接回车接受默认，
+也可以输入其它端口（1-65535）。写成 `DIGEN_LISTEN=0.0.0.0:8000` 形式的环境变量可跳过该询问。
+
+`/metrics` 不鉴权，所以请用防火墙 / 安全组只放行可信网段；只想本机访问就设
+`DIGEN_LISTEN=127.0.0.1:8000`。
 
 ## workspace 备份后端（首次安装时选择）
 
@@ -37,13 +40,22 @@ workspace 备份后端（节点本地盘 -> restic 增量备份；可跳过，�
 选择 [1/2/3]（默认 3）:
 ```
 
-选 S3 后这些字段都有默认值，直接回车即可（非交互安装也取这些默认）：
+选 S3 后 bucket 会给出二选一（直接回车 = 生产桶）：
+
+```
+选择 bucket：
+  1) ribo-bot-backup-prod（生产备份桶）
+  2) ribo-bot-backup-test（测试备份桶）
+选择 [1/2]（默认 1）:
+```
+
+其余字段都有默认值，直接回车即可（非交互安装也取这些默认）：
 
 | 字段 | 默认值 |
 |---|---|
 | repo id | `s3-wasabi`（NFS 后端为 `nfs-<region>`） |
 | endpoint | `https://s3.ap-southeast-1.wasabisys.com`（Wasabi 新加坡） |
-| bucket | `ribo-bot-backup-prod` |
+| bucket | `ribo-bot-backup-prod`（可选 `ribo-bot-backup-test`） |
 | prefix | `persistent/bot-workspaces` |
 | region | `ap-southeast-1` |
 
@@ -92,7 +104,10 @@ sudo DIGEN_NODE_REGION=cn-1 ./install.sh install --version v2026.11.13 \
 
 - 不给 `--backup-backend` 且非 TTY（CI / `curl | bash`）→ 按“不启用”处理，不会卡住。
 - S3 的 endpoint / bucket 有默认值（Wasabi 新加坡 + `ribo-bot-backup-prod`），回车即接受；
-  非交互时同样取默认，但 AK/SK 和 restic 密码只能由环境变量提供（缺失会直接报错）。
+  bucket 也可在交互时选 `ribo-bot-backup-test`，或用 `--backup-bucket` 覆盖。非交互时取生产桶默认，
+  但 AK/SK 和 restic 密码只能由环境变量提供（缺失会直接报错）。
+- API 端口默认 `8000` 且只在首次安装时询问；非交互安装取默认，也可用 `DIGEN_LISTEN` 指定完整
+  `host:port`。升级/重装不会重问，保留现有配置。
 - 已存在 `backup-repos.json` 时升级/重装一律不覆盖，也不会再问；要换后端请先移走该文件。
   （旧条目别删：`bot.workspace_backup.repo_id` 还指着它，删了历史快照 restore 不了。）
 - repo id 约定 `<type>-<位置或角色>`：`s3-wasabi`、`s3-mirror`、`nfs-cn-1`。
